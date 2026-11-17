@@ -186,6 +186,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
     <label for="inMemo">메모 (선택, 이름 아래 한 줄)</label>
     <input id="inMemo" maxlength="60" placeholder="예: 현장 점검">
   </div>
+  <div class="row"><span>찍으면 바로 사진함 저장 창 열기</span><label class="switch"><input type="checkbox" id="swAuto"><span></span></label></div>
   <div class="row"><span>초 단위 표시 (HH:MM:SS)</span><label class="switch"><input type="checkbox" id="swSec"><span></span></label></div>
   <div class="btns"><button class="pill" id="btnSheetDone">완료</button></div>
 </div>
@@ -214,7 +215,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
   const pad = n => String(n).padStart(2,'0');
 
   // ---------- settings (per device) ----------
-  const DEFAULTS = {name:'', showName:true, showAddr:true, manualAddr:'', memo:'', showSec:false, facing:'environment'};
+  const DEFAULTS = {autoSave:true, name:'', showName:true, showAddr:true, manualAddr:'', memo:'', showSec:false, facing:'environment'};
   let S = {...DEFAULTS};
   try { Object.assign(S, JSON.parse(localStorage.getItem('timemark.settings')||'{}')); } catch(e){}
   const saveS = () => { try { localStorage.setItem('timemark.settings', JSON.stringify(S)); } catch(e){} };
@@ -531,15 +532,41 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
   // ---------- capture ----------
   const shots = []; // {url, blob, name}
   function fileName(d){ return `timemark_${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`; }
-  function finishCanvas(c, when){
+  function dataURLtoBlob(d){
+    const [h, b64] = d.split(','), bin = atob(b64), u8 = new Uint8Array(bin.length);
+    for (let i=0;i<bin.length;i++) u8[i] = bin.charCodeAt(i);
+    return new Blob([u8], {type: h.slice(5, h.indexOf(';'))});
+  }
+  // synchronous on purpose: iPhone only opens the share sheet while the shutter tap is still "fresh"
+  function finishCanvas(c, when, fromTap){
     drawStamp(c.getContext('2d'), c.width, c.height, when);
-    c.toBlob(blob => {
-      if (!blob){ toast('사진을 만들지 못했어요'); return; }
-      const url = URL.createObjectURL(blob);
-      shots.push({url, blob, name:fileName(when)});
-      $('thumb').innerHTML = `<img src="${url}" alt="">`;
-      toast('촬영했어요');
-    }, 'image/jpeg', 0.92);
+    let blob;
+    try { blob = dataURLtoBlob(c.toDataURL('image/jpeg', 0.92)); } catch(e){ toast('사진을 만들지 못했어요'); return; }
+    const url = URL.createObjectURL(blob);
+    const shot = {url, blob, name:fileName(when)};
+    shots.push(shot);
+    $('thumb').innerHTML = `<img src="${url}" alt="">`;
+    if (S.autoSave) autoSave(shot, fromTap); else toast('촬영했어요');
+  }
+  async function shareShot(s){
+    const file = new File([s.blob], s.name, {type:'image/jpeg'});
+    if (navigator.canShare && navigator.canShare({files:[file]})){
+      await navigator.share({files:[file]});   // iPhone: tap '이미지 저장' → 사진 앱
+      return 'shared';
+    }
+    const a = document.createElement('a'); a.href = s.url; a.download = s.name; document.body.appendChild(a); a.click(); a.remove();
+    return 'downloaded';
+  }
+  async function autoSave(s, fromTap){
+    if (dl){ try { await dl.save({filename:s.name, data:s.blob}); toast('저장했어요'); } catch(e){} return; }
+    if (!fromTap){ openViewer(shots.indexOf(s)); toast("'저장/공유'를 눌러 사진함에 저장하세요"); return; }
+    try {
+      const r = await shareShot(s);
+      if (r==='downloaded') toast('저장했어요');
+    } catch(e){
+      if (e && e.name==='AbortError') { toast('저장 안 함 · 썸네일에서 다시 저장할 수 있어요'); return; }
+      openViewer(shots.indexOf(s)); toast("'저장/공유'를 눌러 사진함에 저장하세요");
+    }
   }
   function captureLive(){
     if (!video.videoWidth) return;
@@ -559,7 +586,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
     ctx.setTransform(1,0,0,1,0,0);
     const f = $('flash'); f.classList.add('on'); requestAnimationFrame(()=>requestAnimationFrame(()=>f.classList.remove('on')));
     if (navigator.vibrate) navigator.vibrate(30);
-    finishCanvas(c, when);
+    finishCanvas(c, when, true);
   }
   $('shutter').onclick = captureLive;
 
@@ -603,29 +630,24 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
   try { if (window.claude && window.claude.use) window.claude.use('downloads').then(x => { dl = x; }).catch(()=>{}); } catch(e){}
   $('vSave').onclick = async () => {
     const s = shots[vi]; if (!s) return;
-    const file = new File([s.blob], s.name, {type:'image/jpeg'});
     if (dl){
       try { await dl.save({filename:s.name, data:s.blob}); toast('저장했어요'); } catch(e){ if (e && e.code!=='declined') toast('저장하지 못했어요'); }
       return;
     }
-    if (navigator.canShare && navigator.canShare({files:[file]})){
-      try { await navigator.share({files:[file]}); return; } catch(e){ if (e && e.name==='AbortError') return; }
-    }
-    const a = document.createElement('a'); a.href = s.url; a.download = s.name; document.body.appendChild(a); a.click(); a.remove();
-    toast('다운로드했어요');
+    try { if (await shareShot(s) === 'downloaded') toast('다운로드했어요'); } catch(e){}
   };
 
   // ---------- settings sheet ----------
   function openSheet(){
     $('inName').value = S.name; $('swName').checked = S.showName; $('swAddr').checked = S.showAddr;
-    $('inAddr').value = S.manualAddr; $('inMemo').value = S.memo; $('swSec').checked = S.showSec;
+    $('inAddr').value = S.manualAddr; $('inMemo').value = S.memo; $('swSec').checked = S.showSec; $('swAuto').checked = S.autoSave;
     renderAutoAddr();
     $('sheetBg').classList.add('show'); $('sheet').classList.add('show');
   }
   function closeSheet(){ $('sheetBg').classList.remove('show'); $('sheet').classList.remove('show'); }
   const bind = (id, key, prop='value') => $(id).addEventListener('input', () => { S[key] = $(id)[prop]; saveS(); renderOverlay(); });
   bind('inName','name'); bind('inAddr','manualAddr'); bind('inMemo','memo');
-  ['swName:showName','swAddr:showAddr','swSec:showSec'].forEach(p => { const [id,k]=p.split(':');
+  ['swName:showName','swAddr:showAddr','swSec:showSec','swAuto:autoSave'].forEach(p => { const [id,k]=p.split(':');
     $(id).addEventListener('change', () => { S[k] = $(id).checked; saveS(); renderOverlay(); }); });
   $('btnSettings').onclick = openSheet; $('btnEdit').onclick = openSheet;
   $('sheetBg').onclick = closeSheet; $('btnSheetDone').onclick = closeSheet;
